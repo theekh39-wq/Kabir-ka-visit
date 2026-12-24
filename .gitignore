@@ -1,5 +1,8 @@
-# Object file
-*.o
-
-# Ada Library Information
-*.ali
+__pycache__/
+*.pyc
+.vercel/
+.env
+# Do not commit live game/API tokens.
+token_ind.json
+token_bd.json
+token_br.json
