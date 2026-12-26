@@ -1,185 +1,231 @@
-from flask import Flask, request, jsonify
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad
+from flask import Flask, jsonify, request
+import aiohttp
+import asyncio
 import json
-import os
-import requests
-import urllib3
-
-import uid_generator_pb2
-import visit_count_pb2
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+from byte import encrypt_api, Encrypt_ID
+from visit_count_pb2 import Info
 
 app = Flask(__name__)
 
-# OB56 protocol settings aligned with the supplied OB56 Like API source.
-RELEASE_VERSION = "OB56"
-APP_VERSION = "1.132.12"
-USER_AGENT = "Dalvik/2.1.0 (Linux; U; Android 9; ASUS_Z01QD Build/PI)"
-X_GA = "v1 1"
-AES_KEY = b"4>!?DMF*4U+:T$.4"
-AES_IV = b"tru1*eN!tIC.b}j~"
 
-REGION_URLS = {
-    "IND": "https://clientbp.freefireind.in/GetPlayerPersonalShow",
-    "BD":  "https://clientbp.ppmainecoonghj.com/GetPlayerPersonalShow",
-    "ID":  "https://clientbp.ppmainecoonghj.com/GetPlayerPersonalShow",
-    "ME":  "https://clientbp.ppmainecoonghj.com/GetPlayerPersonalShow",
-    "PK":  "https://clientbp.ppmainecoonghj.com/GetPlayerPersonalShow",
-    "RU":  "https://clientbp.ppmainecoonghj.com/GetPlayerPersonalShow",
-    "BR":  "https://client.us.freefiremobile.com/GetPlayerPersonalShow",
-    "US":  "https://client.us.freefiremobile.com/GetPlayerPersonalShow",
-    "SAC": "https://client.us.freefiremobile.com/GetPlayerPersonalShow",
-    "NA":  "https://client.us.freefiremobile.com/GetPlayerPersonalShow",
-}
-
-
-def encrypt_message(plaintext: bytes) -> bytes:
-    cipher = AES.new(AES_KEY, AES.MODE_CBC, AES_IV)
-    return cipher.encrypt(pad(plaintext, AES.block_size))
-
-
-def create_profile_payload(uid: str) -> bytes:
-    message = uid_generator_pb2.uid_generator()
-    message.krishna_ = int(uid)
-    message.teamXdarks = 1
-    return encrypt_message(message.SerializeToString())
-
-
-def load_token(region: str):
-    """Load a region token. OB56 tokens should be used in these files."""
-    env_token = os.getenv("OB56_TOKEN", "").strip()
-    if env_token:
-        return env_token
-
-    if region == "IND":
-        filename = "token_ind.json"
-    elif region == "BD":
-        filename = "token_bd.json"
-    elif region in {"BR", "US", "SAC", "NA"}:
-        filename = "token_br.json"
-    elif region == "ID":
-        filename = "token_id.json"
-    elif region == "RU":
-        filename = "token_ru.json"
+def load_tokens(server_name):
+    if server_name == "IND":
+        path = "token_ind.json"
+    elif server_name in {"BR", "US", "SAC", "NA"}:
+        path = "token_br.json"
     else:
-        filename = "token_ind.json"
+        path = "token_bd.json"
 
-    filepath = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except FileNotFoundError:
+
+        tokens = [
+            item["token"]
+            for item in data
+            if isinstance(item, dict)
+            and item.get("token")
+            and item["token"] != "N/A"
+        ]
+        return tokens, len(tokens)
+
+    except (OSError, json.JSONDecodeError, TypeError) as e:
+        app.logger.error("Token load error: %s", e)
+        return [], 0
+
+
+def get_url(server_name):
+    if server_name == "IND":
+        return (
+            "https://clientbp.freefireind.in/"
+            "GetPlayerPersonalShow"
+        )
+    elif server_name in {"BR", "US", "SAC", "NA"}:
+        return (
+            "https://clientbp.freefireind.in/"
+            "GetPlayerPersonalShow"
+        )
+
+    return (
+        "https://clientbp.freefireind.in/"
+        "GetPlayerPersonalShow"
+    )
+
+
+def parse_protobuf_response(response_data):
+    try:
+        info = Info()
+        info.ParseFromString(response_data)
+
+        account = info.AccountInfo
+
+        return {
+            "uid": account.UID or 0,
+            "nickname": account.PlayerNickname or "",
+            "likes": account.Likes or 0,
+            "region": account.PlayerRegion or "",
+            "level": account.Levels or 0,
+        }
+
+    except Exception as e:
+        app.logger.error("Protobuf parsing error: %s", e)
         return None
-    except (json.JSONDecodeError, OSError):
-        return None
-
-    if isinstance(data, list):
-        for item in data:
-            if isinstance(item, dict) and item.get("token"):
-                return str(item["token"])
-            if isinstance(item, str) and item.strip():
-                return item.strip()
-    elif isinstance(data, dict):
-        if data.get("token"):
-            return str(data["token"])
-        # Also accept { "tokens": [...] } format.
-        tokens = data.get("tokens")
-        if isinstance(tokens, list):
-            for item in tokens:
-                if isinstance(item, dict) and item.get("token"):
-                    return str(item["token"])
-                if isinstance(item, str) and item.strip():
-                    return item.strip()
-    return None
 
 
-def fetch_profile(uid: str, region: str):
-    token = load_token(region)
-    if not token:
-        return None, f"No OB56 token configured for region {region}."
-
-    url = REGION_URLS.get(region)
-    if not url:
-        return None, "Unsupported region. Use IND, BD, ID, ME, PK, RU, BR, US, SAC or NA."
-
-    payload = create_profile_payload(uid)
+async def visit(session, url, token, data):
     headers = {
-        "User-Agent": USER_AGENT,
-        "Connection": "Keep-Alive",
-        "Accept-Encoding": "gzip",
+        "ReleaseVersion": "OB56",
+        "X-GA": "v1 1",
         "Authorization": f"Bearer {token}",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "X-GA": X_GA,
-        "ReleaseVersion": RELEASE_VERSION,
     }
 
     try:
-        response = requests.post(
+        async with session.post(
             url,
-            data=payload,
             headers=headers,
-            verify=False,
-            timeout=15,
-        )
-    except requests.RequestException as exc:
-        return None, f"Request failed: {type(exc).__name__}: {exc}"
+            data=data,
+            timeout=aiohttp.ClientTimeout(total=20),
+        ) as resp:
+            body = await resp.read()
 
-    if response.status_code != 200:
-        return None, f"Game server returned HTTP {response.status_code}."
+            # HTTP success only; this does not independently
+            # confirm that the in-game visit counter increased.
+            return resp.status == 200, body, resp.status
 
-    try:
-        info = visit_count_pb2.Info()
-        info.ParseFromString(response.content)
-        if not info.HasField("AccountInfo"):
-            return None, "OB56 profile response did not contain AccountInfo."
-        account = info.AccountInfo
-    except Exception as exc:
-        return None, f"Unable to decode OB56 profile response: {type(exc).__name__}: {exc}"
-
-    # The extended parser reads OB55-known field numbers if OB56 still returns them.
-    # If the OB56 response omits Level/Region, return N/A/requested region.
-    level_value = int(account.Levels)
-    level = level_value if level_value > 0 else None
-    player_region = str(account.PlayerRegion).strip()
-
-    return {
-        "uid": str(account.UID),
-        "nickname": str(account.PlayerNickname),
-        "region": player_region or region,
-        "level": level if level is not None else "N/A",
-    }, None
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        app.logger.warning("Request failed: %s", e)
+        return False, None, None
 
 
-@app.get("/health")
-def health():
+async def process_accounts(tokens, uid, server_name):
+    url = get_url(server_name)
+    total_sent = 0
+    total_success = 0
+    total_failed = 0
+    player_info = None
+
+    encrypted = encrypt_api("08" + Encrypt_ID(str(uid)) + "1801")
+    data = bytes.fromhex(encrypted)
+
+    timeout = aiohttp.ClientTimeout(total=25)
+    connector = aiohttp.TCPConnector(limit=20)
+
+    async with aiohttp.ClientSession(
+        connector=connector,
+        timeout=timeout,
+    ) as session:
+
+        # Process each available token once; do not repeat tokens
+        # to force the success count to reach a target.
+        for start in range(0, len(tokens), 20):
+            batch = tokens[start:start + 20]
+
+            results = await asyncio.gather(
+                *[
+                    visit(session, url, token, data)
+                    for token in batch
+                ]
+            )
+
+            total_sent += len(batch)
+
+            for success, body, status in results:
+                if success:
+                    total_success += 1
+
+                    if player_info is None and body:
+                        player_info = parse_protobuf_response(body)
+                else:
+                    total_failed += 1
+
+            app.logger.info(
+                "Sent=%s HTTP-success=%s Failed=%s",
+                total_sent,
+                total_success,
+                total_failed,
+            )
+
+    return total_sent, total_success, total_failed, player_info
+
+
+@app.route("/", methods=["GET"])
+def home():
     return jsonify({
-        "status": "ok",
-        "version": RELEASE_VERSION,
-        "app_version": APP_VERSION,
-        "service": "info-api",
+        "status": "online",
+        "endpoint": "/visit",
+        "required_parameters": ["uid", "server_name", "key"],
     })
 
 
-@app.get("/info")
-def info():
-    uid = (request.args.get("uid") or request.args.get("UID") or "").strip()
-    region = (request.args.get("region") or request.args.get("server_name") or "").strip().upper()
+@app.route("/visit", methods=["GET"])
+def send_visits_query():
+    uid = request.args.get("uid", "").strip()
+    server_name = request.args.get("server_name", "").strip().upper()
+    key = request.args.get("key", "")
 
-    if not uid or not uid.isdigit():
-        return jsonify({"error": "Valid UID is required."}), 400
-    if not region:
-        return jsonify({"error": "Region is required. Example: IND"}), 400
-    if region not in REGION_URLS:
-        return jsonify({"error": "Unsupported region.", "region": region}), 400
+    if not uid or not server_name or not key:
+        return jsonify({
+            "error": "Missing parameters: uid, server_name, key"
+        }), 400
 
-    profile, error = fetch_profile(uid, region)
-    if error:
-        return jsonify({"error": error, "uid": uid, "region": region, "version": RELEASE_VERSION}), 502
+    if key != "DANNY":
+        return jsonify({"error": "Invalid API key"}), 401
 
-    return jsonify(profile)
+    try:
+        uid_int = int(uid)
+        if uid_int <= 0:
+            raise ValueError
+    except ValueError:
+        return jsonify({"error": "uid must be a positive integer"}), 400
+
+    if server_name not in {
+        "IND", "BR", "US", "SAC", "NA",
+        "BD", "ME", "PK", "TH", "VN", "ID"
+    }:
+        return jsonify({"error": "Unsupported server_name"}), 400
+
+    tokens, token_count = load_tokens(server_name)
+
+    if token_count == 0:
+        return jsonify({
+            "error": "No valid tokens found for server",
+            "available_accounts": 0,
+            "total_sent": 0,
+            "total_success": 0,
+            "total_failed": 0,
+        }), 500
+
+    try:
+        total_sent, total_success, total_failed, player_info = (
+            asyncio.run(
+                process_accounts(tokens, uid_int, server_name)
+            )
+        )
+    except Exception:
+        app.logger.exception("Processing failed")
+        return jsonify({
+            "error": "Processing failed; check server logs",
+            "available_accounts": token_count,
+        }), 500
+
+    response = {
+        "available_accounts": token_count,
+        "total_sent": total_sent,
+        "total_success": total_success,
+        "total_failed": total_failed,
+        "count_type": "HTTP responses, not confirmed in-game visits",
+    }
+
+    if player_info:
+        response.update(player_info)
+    else:
+        response["player_info"] = (
+            "Could not decode player information"
+        )
+
+    return jsonify(response), 200
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    app.run(host="0.0.0.0", port=8000)
+

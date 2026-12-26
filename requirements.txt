@@ -1,5 +1,4 @@
-Flask
-requests
-pycryptodome
+flask
+aiohttp
 protobuf
-Werkzeug
+pycryptodome
